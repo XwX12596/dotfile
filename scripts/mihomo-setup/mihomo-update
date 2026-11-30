@@ -1,0 +1,301 @@
+#!/usr/bin/python3
+"""持久化更新 Mihomo 配置：远程基础 YAML + 本地递归覆写。"""
+import argparse
+import fcntl
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import MutableMapping
+from copy import deepcopy
+from datetime import datetime
+from urllib.parse import urlsplit
+
+from ruamel.yaml import YAML
+from ruamel.yaml.util import load_yaml_guess_indent
+
+BASE = Path('/etc/mihomo')
+CONFIG = BASE / 'config.yaml'
+OVERRIDE = BASE / 'override.yaml'
+SUB_URL = BASE / 'subscription.url'
+RAW = BASE / 'subscription.yaml'
+BACKUPS = BASE / 'backups'
+DATA = Path('/var/lib/mihomo')
+SERVICE = 'mihomo.service'
+MAX_BYTES = 32 * 1024 * 1024
+
+class UpdateError(Exception):
+    pass
+
+
+def yaml_mapping(path, label, guess=False):
+    try:
+        if path.stat().st_size > MAX_BYTES:
+            raise UpdateError(f'{label}超过大小限制（32 MiB）')
+        text = path.read_text(encoding='utf-8-sig')
+        y = YAML(typ='rt')
+        y.preserve_quotes = True
+        y.allow_duplicate_keys = False
+        y.width = 4096
+        if guess:
+            obj, indent, offset = load_yaml_guess_indent(text, yaml=y)
+            if indent and 1 <= indent <= 8:
+                if offset is None:
+                    y.indent(mapping=indent)
+                elif 0 <= offset <= 6 and indent >= offset + 2:
+                    y.indent(mapping=max(1, indent-offset), sequence=indent, offset=offset)
+        else:
+            obj = y.load(text)
+    except UpdateError:
+        raise
+    except Exception as exc:
+        # 解析错误可能包含订阅密码或 token，不打印原始 YAML。
+        raise UpdateError(f'{label}读取/解析失败：{type(exc).__name__}') from None
+    if not isinstance(obj, MutableMapping):
+        raise UpdateError(f'{label}必须是单个 YAML 字典（完整 Mihomo 配置）')
+    return y, obj
+
+
+def merge(base, override):
+    """递归合并映射；序列、标量、null 整体替换；不重建未修改字段。"""
+    for key, value in override.items():
+        if key in base and isinstance(base[key], MutableMapping) and isinstance(value, MutableMapping):
+            # 避免修改共享 YAML 锚点所指向的其他配置块。
+            copy = deepcopy(base[key])
+            if hasattr(copy, 'yaml_set_anchor'):
+                copy.yaml_set_anchor(None)
+            base[key] = copy
+            merge(copy, value)
+        else:
+            base[key] = deepcopy(value)
+    return base
+
+
+def validate_full_config(obj):
+    proxies = obj.get('proxies')
+    providers = obj.get('proxy-providers')
+    if not ((isinstance(proxies, list) and len(proxies)) or
+            (isinstance(providers, MutableMapping) and len(providers))):
+        raise UpdateError('订阅中没有代理节点或 proxy-providers；不接受 HTML/Base64/仅链接列表')
+    if not isinstance(obj.get('rules'), list) or not obj['rules']:
+        raise UpdateError('订阅中没有非空 rules；本工具要求完整规则型 Mihomo 配置')
+
+
+def guard_controller(config, allow):
+    addr = str(config.get('external-controller') or '')
+    if not addr:
+        return
+    host = addr.rsplit(':', 1)[0].strip('[]').lower()
+    local = host in ('127.0.0.1', '::1', 'localhost')
+    secret = config.get('secret')
+    if not local and (not isinstance(secret, str) or not secret.strip()):
+        if not allow:
+            raise UpdateError('控制 API 非回环监听且无 secret。请在 override.yaml 设置强 secret；'
+                              '仅在明确接受风险时使用 --allow-insecure-controller')
+        print('警告：控制 API 非回环监听且无 secret，请确认防火墙已限制访问。', file=sys.stderr)
+
+
+def download(dest, args):
+    try:
+        url = SUB_URL.read_text(encoding='utf-8').strip()
+        parts = urlsplit(url)
+        if parts.scheme != 'https' or not parts.hostname or re.search(r'[\s"\\\x00-\x1f]', url):
+            raise ValueError
+    except (OSError, ValueError):
+        raise UpdateError('请在 /etc/mihomo/subscription.url 写入完整 HTTPS 订阅 URL（单行）') from None
+    # URL 通过 stdin 传递，避免出现在 ps 命令行或 shell history 中。
+    cmd = ['curl', '-q', '-fLsS', '--connect-timeout', '15', '--max-time', '120',
+           '--max-redirs', '5', '--max-filesize', str(MAX_BYTES), '--proto', '=https',
+           '--proto-redir', '=https', '--output', str(dest)]
+    if args.direct:
+        cmd += ['--noproxy', '*']
+    else:
+        proxy = args.proxy
+        if not proxy:
+            _, current = yaml_mapping(CONFIG, '当前配置')
+            port = current.get('mixed-port') or current.get('port') or 7890
+            if not isinstance(port, int) or not 1 <= port <= 65535:
+                raise UpdateError('当前代理端口无效，请指定 --proxy 或 --direct')
+            proxy = f'http://127.0.0.1:{port}'
+        cmd += ['--proxy', proxy, '--noproxy', '']
+    result = subprocess.run(cmd + ['--config', '-'], input=f'url = "{url}"\n',
+                            text=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if result.returncode:
+        raise UpdateError(f'订阅下载失败（curl exit {result.returncode}）；可尝试 --direct 或 --proxy。'
+                          '为避免泄漏订阅 URL，未输出 curl 原始错误文本。')
+
+
+def sysprop(prop):
+    return subprocess.check_output(['systemctl', 'show', SERVICE, '-p', prop, '--value'], text=True).strip()
+
+
+def validate_mihomo(candidate):
+    cmd = ['mihomo', '-t', '-d', str(DATA), '-f', str(candidate)]
+    user = sysprop('User')
+    group = sysprop('Group')
+    if user and user not in ('root', '0'):
+        cmd = ['runuser', '-u', user] + (['-g', group] if group else []) + ['--'] + cmd
+    try:
+        subprocess.run(cmd, check=True, timeout=120)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        raise UpdateError('Mihomo 配置校验失败；未替换 config.yaml') from None
+
+
+def create_stage(prefix, source=None, reference=None):
+    fd, name = tempfile.mkstemp(prefix=prefix, suffix='.yaml', dir=BASE)
+    path = Path(name)
+    try:
+        with os.fdopen(fd, 'wb') as out:
+            if source is not None:
+                with source.open('rb') as f:
+                    shutil.copyfileobj(f, out)
+            if reference is not None:
+                s = reference.stat()
+                os.fchown(out.fileno(), s.st_uid, s.st_gid)
+                os.fchmod(out.fileno(), stat.S_IMODE(s.st_mode))
+            out.flush()
+            os.fsync(out.fileno())
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def preserve_permissions(path, reference):
+    s = reference.stat()
+    os.chown(path, s.st_uid, s.st_gid)
+    os.chmod(path, stat.S_IMODE(s.st_mode))
+
+
+def restart_and_check():
+    try:
+        if subprocess.run(['systemctl', 'restart', SERVICE], timeout=60).returncode:
+            return False
+        # 不接受一直处于自动重启的服务；检查两个时间点的 MainPID。
+        time.sleep(2)
+        first = sysprop('MainPID')
+        time.sleep(4)
+        return (first not in ('', '0') and first == sysprop('MainPID') and
+                sysprop('ActiveState') == 'active' and sysprop('SubState') == 'running')
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
+def backup_config():
+    BACKUPS.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(BACKUPS, 0o700)
+    fd, name = tempfile.mkstemp(prefix=datetime.now().strftime('config-%Y%m%d-%H%M%S-'),
+                                suffix='.yaml', dir=BACKUPS)
+    path = Path(name)
+    with os.fdopen(fd, 'wb') as out, CONFIG.open('rb') as src:
+        shutil.copyfileobj(src, out)
+        out.flush()
+        os.fsync(out.fileno())
+    return path
+
+
+def apply(candidate):
+    backup = backup_config()
+    # 保留旧配置的所有者、权限；在同一文件系统内原子替换。
+    rollback = create_stage('.rollback-', backup, CONFIG)
+    try:
+        os.replace(candidate, CONFIG)
+        print(f'已替换配置，备份：{backup}', flush=True)
+        try:
+            success = restart_and_check()
+        except BaseException:
+            success = False
+        if not success:
+            print('服务未稳定启动，恢复旧配置。', file=sys.stderr, flush=True)
+            os.replace(rollback, CONFIG)
+            subprocess.run(['systemctl', 'reset-failed', SERVICE], check=False)
+            if not restart_and_check():
+                raise UpdateError(f'旧配置已恢复，但服务仍未稳定运行；请查看 journalctl -u mihomo。备份：{backup}')
+            raise UpdateError('新配置启动失败，已恢复旧配置并重启旧服务。')
+    finally:
+        rollback.unlink(missing_ok=True)
+    return backup
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    src = parser.add_mutually_exclusive_group()
+    src.add_argument('--from-file', type=Path, metavar='YAML', help='使用本地完整订阅 YAML，不联网')
+    src.add_argument('--cached', action='store_true', help='使用上次成功保存的原始订阅，仅重新应用覆写')
+    net = parser.add_mutually_exclusive_group()
+    net.add_argument('--direct', action='store_true', help='直接下载订阅，不使用 HTTP 代理')
+    net.add_argument('--proxy', help='指定下载订阅所用的代理，例如 http://127.0.0.1:7890')
+    parser.add_argument('--check', action='store_true', help='下载、合并和校验，但不替换配置、不重启')
+    parser.add_argument('--allow-insecure-controller', action='store_true', help='明确允许无 secret 的非回环控制 API（不推荐）')
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        raise UpdateError('请使用 sudo mihomo-update')
+    if not CONFIG.is_file() or CONFIG.is_symlink() or not DATA.is_dir():
+        raise UpdateError('未找到预期的普通配置文件或数据目录；请确认 systemctl cat mihomo')
+    if sysprop('LoadState') != 'loaded':
+        raise UpdateError('未找到 mihomo.service')
+    os.umask(0o077)
+    with (BASE / '.update.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise UpdateError('已有更新任务正在运行') from None
+        with tempfile.TemporaryDirectory(prefix='.subscription-', dir=BASE) as temp:
+            remote = Path(temp) / 'remote.yaml'
+            candidate = None
+            raw_stage = None
+            try:
+                print('[1/5] 获取原始订阅', flush=True)
+                if args.from_file or args.cached:
+                    source = RAW if args.cached else args.from_file
+                    if not source.is_file() or source.stat().st_size > MAX_BYTES:
+                        raise UpdateError('本地订阅不存在或过大')
+                    shutil.copyfile(source, remote)
+                else:
+                    download(remote, args)
+                print('[2/5] 检查 YAML 并覆写指定字段', flush=True)
+                y, base = yaml_mapping(remote, '原始订阅', guess=True)
+                validate_full_config(base)
+                _, override = yaml_mapping(OVERRIDE, 'override.yaml')
+                merged = merge(base, override)
+                validate_full_config(merged)
+                guard_controller(merged, args.allow_insecure_controller)
+                candidate = create_stage('.candidate-')
+                with candidate.open('w', encoding='utf-8') as out:
+                    y.dump(merged, out)
+                    out.flush()
+                    os.fsync(out.fileno())
+                preserve_permissions(candidate, CONFIG)
+                print('[3/5] Mihomo 校验候选配置', flush=True)
+                validate_mihomo(candidate)
+                if args.check:
+                    print('检查成功：未替换 config.yaml，未重启服务。')
+                    return
+                # 原始订阅仅在成功应用之后才保存，权限始终为 root 0600。
+                raw_stage = create_stage('.raw-', remote)
+                print('[4/5] 备份、原子替换配置并重启', flush=True)
+                backup = apply(candidate)
+                print('[5/5] 保存原始订阅', flush=True)
+                try:
+                    os.replace(raw_stage, RAW)
+                except OSError:
+                    print('警告：新配置已经生效，但未能保存原始订阅缓存。', file=sys.stderr)
+                    raise UpdateError('请检查 /etc/mihomo 的磁盘空间和权限') from None
+                print(f'更新成功。备份：{backup}')
+            finally:
+                for path in (candidate, raw_stage):
+                    if path is not None:
+                        path.unlink(missing_ok=True)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (UpdateError, OSError, subprocess.SubprocessError) as exc:
+        print(f'更新失败：{exc}', file=sys.stderr)
+        sys.exit(1)

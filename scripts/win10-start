@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+
+mode=${1-}
+if [[ $# != 1 || ( $mode != spice && $mode != vfio ) ]]; then
+    printf 'Usage: win10-start {spice|vfio}\n' >&2
+    exit 2
+fi
+
+profiles="$HOME/.config/libvirt/win10-profiles"
+profile="$profiles/win10-$mode.xml"
+libvirt=(virsh -c qemu:///system)
+
+exec 9>"$profiles/.switch.lock"
+if ! flock -n 9; then
+    printf 'Another win10-start command is already running.\n' >&2
+    exit 1
+fi
+
+state=$("${libvirt[@]}" domstate win10)
+if [[ $state != 'shut off' ]]; then
+    printf 'win10 is %s. Shut down Windows before switching modes.\n' "$state" >&2
+    exit 1
+fi
+
+info=$("${libvirt[@]}" dominfo win10)
+if ! grep -Eq '^Managed save:[[:space:]]+no$' <<< "$info"; then
+    printf 'Resume the saved Windows session and shut it down before switching modes.\n' >&2
+    exit 1
+fi
+
+"${libvirt[@]}" define --validate "$profile"
+"${libvirt[@]}" start win10
